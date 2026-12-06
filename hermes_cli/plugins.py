@@ -172,6 +172,23 @@ VALID_HOOKS: set[str] = {
     # spawn; completed/blocked fire in the WORKER (or whichever process drove it). Kwargs: task_id,
     # board, assignee, run_id, profile_name; completed adds summary, blocked adds reason.
     "kanban_task_claimed", "kanban_task_completed", "kanban_task_blocked",
+    # Kanban VETO hooks (hermes_cli.kanban_db), fired BEFORE the board write; the only kanban hooks whose
+    # return value matters. A callback returns None (proceed) or {"refuse": "<reason>"} (first refusal wins).
+    # Fail-open: raising, returning anything else, or exceeding the short cap (kanban.veto_hook_timeout_seconds,
+    # default 3s; worker abandoned, see _HOOK_TIMEOUT_BOUNDED_HOOKS) lets the board proceed as if unhooked.
+    # Callbacks run on a helper thread: keep them fast, and never write kanban.db from them.
+    # kanban_pre_claim: inside claim_task's write txn, after status == 'ready' is confirmed, before the claim
+    #   is written. Kwargs: task_id, board, assignee, workspace_path, claimer. A refusal makes claim_task
+    #   return None, leaves the card 'ready' and appends a `claim_refused` event {reason, by: "plugin"}
+    #   (not repeated while the newest claimed/claim_refused event is a claim_refused with the same reason).
+    #   The caller HOLDS the SQLite write lock: a callback that writes kanban.db would block on it until the
+    #   cap expires, so it must NOT touch the board DB (read-only access from another connection is fine).
+    # kanban_pre_complete: start of complete_task, after the row is loaded (only for running/ready/blocked/
+    #   review cards), before any completion gate or write. Kwargs: task_id, board, assignee, actor (profile |
+    #   "cli:<os user>" | "dashboard" | None), force, summary, metadata, run_id. A refusal appends a
+    #   `completion_refused` event {reason, by: "plugin"} and raises kanban_db.CompletionRefused(reason);
+    #   the card is not mutated.
+    "kanban_pre_claim", "kanban_pre_complete",
     # Kanban worker/mutation/tick observers; returns ignored; fire sites short-circuit on
     # has_hook(). Kwargs: task_id, profile_name, board, assignee, run_id plus, per hook:
     # worker_spawned (DISPATCHER, after PID persisted, inside the dispatch lock — stay fast):
@@ -240,6 +257,28 @@ class LoadedPlugin:
     load_failed: bool = False  # its import or register() raised or overran its deadline
     # Bundled platform recorded as a not-yet-imported loader (see _register_deferred_platform).
     deferred: bool = False
+
+
+_KANBAN_VETO_TIMEOUT_SECS = 3.0
+
+
+def _resolve_kanban_veto_timeout() -> float:
+    """Callback cap for the kanban veto hooks from ``kanban.veto_hook_timeout_seconds`` (default 3s).
+    ``kanban_pre_claim`` runs under the board's write lock, so the cap is short, always positive (a
+    non-positive or non-numeric value falls back to the default rather than unbounding the hook) and
+    clamped to ``_MAX_HOOK_CALLBACK_TIMEOUT_SECS``."""
+    default = _KANBAN_VETO_TIMEOUT_SECS
+    try:
+        kanban_cfg = (load_config_readonly() or {}).get("kanban")
+        if not isinstance(kanban_cfg, dict) or kanban_cfg.get("veto_hook_timeout_seconds") is None:
+            return default
+        timeout = float(kanban_cfg["veto_hook_timeout_seconds"])
+    except Exception:
+        return default
+    if timeout <= 0:
+        logger.warning("kanban.veto_hook_timeout_seconds=%g is not positive; using default %gs", timeout, default)
+        return default
+    return min(timeout, _MAX_HOOK_CALLBACK_TIMEOUT_SECS)
 
 
 def _resolve_hook_callback_timeout() -> float:

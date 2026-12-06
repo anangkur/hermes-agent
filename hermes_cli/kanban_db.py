@@ -193,6 +193,27 @@ def _kanban_observer_consumed(event: str) -> bool:
         return False
 
 
+def _kanban_veto_reason(event: str, task_id: str, **fields: Any) -> Optional[str]:
+    """Fire a VETO hook (``kanban_pre_claim`` / ``kanban_pre_complete``) BEFORE the board
+    write; return the first ``{"refuse": "<reason>"}`` a plugin answers with, else ``None``.
+
+    Fail-open: nothing subscribed, a malformed answer, a raising or timed-out callback
+    (bounded by ``kanban.veto_hook_timeout_seconds``) or a failure of the dispatch itself all mean "proceed as if unhooked" — only an explicit
+    refusal vetoes, so a broken plugin can never wedge the board."""
+    if not _kanban_observer_consumed(event):
+        return None
+    try:
+        from hermes_cli.lifecycle import invoke_hook
+
+        for result in invoke_hook(event, task_id=task_id, board=get_current_board(), **fields):
+            reason = result.get("refuse") if isinstance(result, dict) else None
+            if isinstance(reason, str) and reason.strip():
+                return reason
+    except Exception as exc:
+        _log.warning("kanban veto hook %s failed (fail-open): %s", event, exc)
+    return None
+
+
 def _fire_worker_spawned_hook(
     conn: sqlite3.Connection, task: Task, workspace_path: str, pid: Optional[int], *,
     board: Optional[str] = None,
@@ -2154,6 +2175,30 @@ def claim_task(
         _reclaim_dangling_run(
             conn, task_id, statuses=("ready",), now=now, note="invariant recovery on re-claim",
         )
+        # Plugin veto (kanban_pre_claim): the card stays 'ready'. Logged once per distinct reason per
+        # claim episode: a dispatcher re-trying every tick doesn't flood the log, but a refusal after a
+        # newer ``claimed`` event (a fresh episode) is logged again.
+        trow = (
+            conn.execute(
+                "SELECT status, assignee, workspace_path FROM tasks WHERE id = ?", (task_id,),
+            ).fetchone()
+            if _kanban_observer_consumed("kanban_pre_claim") else None
+        )
+        if trow is not None and trow["status"] == "ready":
+            refused = _kanban_veto_reason(
+                "kanban_pre_claim", task_id, assignee=trow["assignee"],
+                workspace_path=trow["workspace_path"], claimer=lock,
+            )
+            if refused is not None:
+                last = conn.execute(
+                    "SELECT kind, payload FROM task_events "
+                    "WHERE task_id = ? AND kind IN ('claimed', 'claim_refused') "
+                    "ORDER BY id DESC LIMIT 1", (task_id,),
+                ).fetchone()
+                if (last is None or last["kind"] != "claim_refused"
+                        or _json_dict(last["payload"]).get("reason") != refused):
+                    _append_event(conn, task_id, "claim_refused", {"reason": refused, "by": "plugin"})
+                return None
         run_id = _claim_and_open_run(conn, task_id, "ready", lock, expires, now, expect_assignee=expect_assignee)
         if run_id is None:
             return None
@@ -2582,6 +2627,16 @@ class LiveClaimError(ValueError):
         )
 
 
+class CompletionRefused(RuntimeError):
+    """``complete_task`` refused by a ``kanban_pre_complete`` plugin veto; ``.reason`` is the
+    plugin's text. Raised before any write (a ``completion_refused`` event is the only trace),
+    so the card keeps its status and the caller can surface the reason."""
+
+    def __init__(self, reason: str):
+        self.reason = reason
+        super().__init__(f"completion refused: {reason}")
+
+
 def _claim_is_live(trow) -> bool:
     """True when a ``running`` task's claim still protects a run: the worker process
     it spawned exists (PID + start-time fingerprint). A claim whose worker is gone,
@@ -2600,7 +2655,7 @@ def complete_task(
     conn: sqlite3.Connection, task_id: str, *, result: Optional[str] = None,
     summary: Optional[str] = None, metadata: Optional[dict] = None,
     created_cards: Optional[Iterable[str]] = None, expected_run_id: Optional[int] = None,
-    fire_lifecycle_hook: bool = True, force: bool = False,
+    fire_lifecycle_hook: bool = True, force: bool = False, actor: Optional[str] = None,
 ) -> bool:
     """``running|ready|blocked|review -> done``; records ``result``.
 
@@ -2618,11 +2673,33 @@ def complete_task(
     or ``summary``, or a stripped result already stored on the card. Empty or
     whitespace-only evidence raises :class:`EmptyCompletionError` after an
     auditable event. Approving a card out of ``review`` stays exempt.
+
+    ``actor`` (profile, ``cli:<user>``, ``dashboard``) is only handed to the
+    ``kanban_pre_complete`` veto hook (fired for running/ready/blocked/review cards); a plugin refusal raises :class:`CompletionRefused`
+    (after a ``completion_refused`` event) before any gate or write.
     """
     now = int(time.time())
     # Cheap pre-check; re-checked inside the txn to close the parent-reopen race.
     if not _parents_satisfied(conn, task_id):
         return False
+    hook_row = (
+        conn.execute(
+            "SELECT status, assignee, current_run_id FROM tasks WHERE id = ?", (task_id,),
+        ).fetchone()
+        if _kanban_observer_consumed("kanban_pre_complete") else None
+    )
+    # Terminal cards (done/archived/...) skip the veto and keep the existing "cannot complete" outcome.
+    if hook_row is not None and hook_row["status"] in ("running", "ready", "blocked", "review"):
+        refused = _kanban_veto_reason(
+            "kanban_pre_complete", task_id, assignee=hook_row["assignee"], actor=actor,
+            force=force, summary=summary if summary is not None else result,
+            metadata=dict(metadata) if isinstance(metadata, dict) else metadata,
+            run_id=expected_run_id if expected_run_id is not None else hook_row["current_run_id"],
+        )
+        if refused is not None:
+            with write_txn(conn):
+                _append_event(conn, task_id, "completion_refused", {"reason": refused, "by": "plugin"})
+            raise CompletionRefused(refused)
     from hermes_cli.kanban_pr_acceptance_store import prepare_acceptance, record_acceptance
     verified_cards = _gate_created_cards(conn, task_id, created_cards, summary or result)
     _gate_empty_completion(conn, task_id, result=result, summary=summary)

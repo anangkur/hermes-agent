@@ -27,7 +27,10 @@ logger = logging.getLogger("hermes_cli.plugins")
 # abandon without join — joining reintroduced a shutdown hang). Unlisted hooks run synchronously.
 # Intentionally unbounded: on_session_finalize/reset (last-chance flush — abandon can lose state);
 # subagent_start (observer); pre_gateway_dispatch (policy gate — neither fail mode is acceptable);
-# pre/post_approval_* (approval UX has its own timeout); kanban_* (own heartbeat/stale reclaim).
+# pre/post_approval_* (approval UX has its own timeout); kanban_task_* observers (own heartbeat/stale
+# reclaim). The kanban VETO hooks (kanban_pre_claim / kanban_pre_complete) ARE bounded, by their own short
+# cap (_resolve_kanban_veto_timeout, default 3s): kanban_pre_claim runs while the caller holds the SQLite
+# write lock, so a hung callback must be abandoned (fail-open) instead of wedging every board writer.
 # The goal is to stop a hung Python plugin callback from wedging the conversation loop (#76821) without
 # joining the worker (avoids the #6622 ThreadPoolExecutor shutdown hang). Hooks not listed below run
 # synchronously to completion. (on_session_start/end stay bounded — they sit on the common session-boundary
@@ -49,12 +52,27 @@ _HOOK_TIMEOUT_BOUNDED_HOOKS: set[str] = {
     "pre_command",
     # Fires inside the compression commit window (lease held): a hung plugin must not wedge the session.
     "post_compaction",
+    # Kanban veto hooks: fail-open (abandoned worker -> _HOOK_SKIPPED -> the board proceeds) under the
+    # dedicated cap from _hook_timeout_for, NOT the 30s global one.
+    "kanban_pre_claim", "kanban_pre_complete",
 }
 # Hooks whose calls are told apart by another payload field: one session's commands are one
 # sequence, so a still-running callback skips that session's next command, not another session's.
 _HOOK_CALL_IDENTITY_FIELDS: dict[str, tuple[str, ...]] = {
     "pre_command": ("session_key",), "post_compaction": ("session_id",), "on_session_open": ("session_id",),
+    "kanban_pre_claim": ("task_id",), "kanban_pre_complete": ("task_id",),
 }
+_KANBAN_VETO_HOOKS = frozenset({"kanban_pre_claim", "kanban_pre_complete"})
+
+
+def _hook_timeout_for(hook_name: str) -> float:
+    """Callback timeout for *hook_name*: the short kanban veto cap for the veto hooks, else the global
+    ``plugins.hook_callback_timeout``."""
+    from hermes_cli.plugins import _resolve_hook_callback_timeout, _resolve_kanban_veto_timeout
+
+    if hook_name in _KANBAN_VETO_HOOKS:
+        return _resolve_kanban_veto_timeout()
+    return _resolve_hook_callback_timeout()
 
 # Policy hooks: timeout / still-running must fail closed (block the tool).
 _HOOK_TIMEOUT_FAIL_CLOSED_HOOKS: set[str] = {"pre_tool_call"}
@@ -296,9 +314,8 @@ class PluginDispatchMixin:
                             failed: Optional[list] = None) -> list[Any]:
         """:meth:`invoke_hook`'s loop over ``callbacks``; each one that raised or timed out is
         appended to ``failed`` when given."""
-        from hermes_cli.plugins import _resolve_hook_callback_timeout
         results: list[Any] = []
-        timeout = _resolve_hook_callback_timeout()
+        timeout = _hook_timeout_for(hook_name)
         use_timeout = _hook_uses_callback_timeout(hook_name, timeout)
         fail_closed = hook_name in _HOOK_TIMEOUT_FAIL_CLOSED_HOOKS
         for cb in callbacks:
@@ -621,11 +638,10 @@ class PluginDispatchMixin:
         run inline. Bounded hooks keep ``plugins.hook_callback_timeout`` via ``asyncio.wait_for``
         (the coroutine is cancelled, not abandoned); a timed-out ``pre_tool_call`` fails closed.
         """
-        from hermes_cli.plugins import _resolve_hook_callback_timeout
         if hook_name != "gateway_platform_event":
             kwargs.setdefault("telemetry_schema_version", OBSERVER_SCHEMA_VERSION)
         results: list[Any] = []
-        timeout = _resolve_hook_callback_timeout()
+        timeout = _hook_timeout_for(hook_name)
         use_timeout = _hook_uses_callback_timeout(hook_name, timeout)
         fail_closed = hook_name in _HOOK_TIMEOUT_FAIL_CLOSED_HOOKS
         for cb in self._hooks.get(hook_name, []):
