@@ -13,7 +13,9 @@ commits below, and nothing else. Rebuild it, do not commit on `main`.
 | `local` | Release tag + the two commits above. Tagged `local-v<release>`. |
 | `rescue/v0.23.0-local` | Local only, never pushed. Snapshot of the uncommitted v0.23.0 overlay; holds obsolete WhatsApp edits. Delete when no longer needed. |
 
-Remotes: `origin` is `anangkur/hermes-agent`, `upstream` is `NousResearch/hermes-agent`.
+Remotes: `origin` is `NousResearch/hermes-agent`, `fork` is `anangkur/hermes-agent`.
+`origin` must stay the official repo: `source_check._read_checkout` reads the repository from
+`origin`'s URL, and a fork URL makes release channels fail to resolve (HTTP 404). Push to `fork`.
 
 ## Why `local` exists
 
@@ -56,12 +58,16 @@ Two host quirks:
 
 ## Syncing the fork
 
-`origin/main` is what a future upstream PR branches from. Keep it current:
+`fork/main` is what a future upstream PR branches from. Keep it current:
 
 ```sh
-git fetch upstream main
-git switch main && git merge --ff-only upstream/main && git push origin main
+git fetch origin main
+git switch -C main origin/main && git push -f fork main
 ```
+
+`hermes update --check` reports "This checkout is newer than the selected release" while
+the install sits on `local`. That is expected: the check compares HEAD with the newest
+stable tag. Rebuild only when a new tag exists.
 
 ## Upstream status
 
